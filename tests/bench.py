@@ -33,7 +33,16 @@ def make_jobs(eng, n_jobs, bs, n_ex, L, r, seed=0):
 
 
 def bench(eng, name, n_jobs, bs, L, r, budget, iters=8):
+    try:
+        _bench(eng, name, n_jobs, bs, L, r, budget, iters)
+    except torch.cuda.OutOfMemoryError:
+        print(f"{name}: OOM", flush=True)
+        torch.cuda.empty_cache()
+
+
+def _bench(eng, name, n_jobs, bs, L, r, budget, iters):
     res = {}
+    torch.cuda.reset_peak_memory_stats()
     for grouped in (False, True):
         eng.grouped = grouped
         jobs = make_jobs(eng, n_jobs, bs, bs * (iters + 3), L, r)
@@ -58,9 +67,9 @@ def bench(eng, name, n_jobs, bs, L, r, budget, iters=8):
 
 def main():
     from huggingface_hub import snapshot_download
-    eng = E.Engine(snapshot_download("Qwen/Qwen3-0.6B"), "cuda:0", max_rows_tokens=int(os.environ.get("ROWS", 4096)))
-    bench(eng, "tiny 40 adapters bs1 L256", 40, 1, 256, 16, 12288)
-    bench(eng, "tiny 20 adapters bs2 L256", 20, 2, 256, 8, 12288)
+    eng = E.Engine(snapshot_download("Qwen/Qwen3-0.6B"), "cuda:0", max_rows_tokens=int(os.environ.get("ROWS", 3072)))
+    bench(eng, "tiny 32 adapters r8 bs1 L256", 32, 1, 256, 8, 12288)
+    bench(eng, "tiny 16 adapters r16 bs2 L256", 16, 2, 256, 16, 12288)
     bench(eng, "burst 8 adapters bs8 L512", 8, 8, 512, 16, 12288)
     bench(eng, "single bs8 L512", 1, 8, 512, 16, 12288)
 

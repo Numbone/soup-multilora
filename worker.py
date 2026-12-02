@@ -6,7 +6,7 @@ import time
 import traceback
 
 # Memory: adapters are capped by count; weights + AdamW states of an r=16 all-linear adapter take ~160 MB.
-MAX_ACTIVE_PARAM_BYTES = 4.0e9
+MAX_ACTIVE_PARAM_BYTES = 3.0e9
 ITER_TOKENS = 12288          # tokens per shared iteration when no fast job is pressed for time
 MIN_ITER_TOKENS = 1024
 
@@ -168,10 +168,24 @@ def _warmup(eng):
                 "train": {"lr": 1e-4, "epochs": 1, "batch_size": 4, "max_len": L, "seed": k},
                 "_arrival": 0, "_deadline": 0}
         jobs.append(eng.new_job(f"warm{k}", spec, ex))
-    for _ in range(3):
-        eng.iterate(jobs, ITER_TOKENS)
-    del jobs
+    import torch
+    # Memory probe: hold a buffer as large as the adapter-state cap, then run full buckets; on OOM shrink the bucket.
+    reserve = torch.empty(int(MAX_ACTIVE_PARAM_BYTES), dtype=torch.uint8, device=eng.device) if eng.cuda else None
+    while True:
+        try:
+            for _ in range(3):
+                eng.iterate(jobs, ITER_TOKENS)
+            break
+        except torch.cuda.OutOfMemoryError:
+            eng.reset_iteration(jobs)
+            torch.cuda.empty_cache()
+            if eng.max_rows_tokens <= 512:
+                raise
+            eng.max_rows_tokens = eng.max_rows_tokens * 3 // 4
+            print(f"warmup OOM: max_rows_tokens -> {eng.max_rows_tokens}", flush=True)
+    del jobs, reserve
     if eng.cuda:
-        import torch
         torch.cuda.synchronize()
+        print(f"warmup ok: max_rows_tokens {eng.max_rows_tokens}, peak "
+              f"{torch.cuda.max_memory_allocated() / 2**30:.1f} GB", flush=True)
         torch.cuda.empty_cache()

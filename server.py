@@ -18,7 +18,7 @@ MODEL_PATH = os.environ["SOUP_MODEL_PATH"]
 TAR_DIR = os.environ.get("SOUP_TAR_DIR", "/tmp/soup-adapters")
 FAST_DEADLINE_S = 60.0   # own estimate only; the harness computes deadlines itself
 BATCH_WINDOW_S = 360.0
-MAX_ROWS_TOKENS = int(os.environ.get("SOUP_MAX_ROWS_TOKENS", "4096"))
+MAX_ROWS_TOKENS = int(os.environ.get("SOUP_MAX_ROWS_TOKENS", "3072"))
 
 app = FastAPI()
 NOT_FOUND = JSONResponse({"error": "not found"}, status_code=404)

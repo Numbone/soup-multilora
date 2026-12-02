@@ -24,7 +24,7 @@ TARGETS = ATTN + MLP
 INIT_SCALE = 2.0 ** 15
 MAX_SCALE = 2.0 ** 16
 GROWTH_INTERVAL = 100
-CE_CHUNK = 1024
+CE_CHUNK = 512
 
 
 class MultiLoRALinear(nn.Module):
@@ -147,7 +147,7 @@ def _ce_chunk(h, w, t):
 
 
 class Engine:
-    def __init__(self, model_path, device, max_rows_tokens=4096):
+    def __init__(self, model_path, device, max_rows_tokens=3072):
         from transformers import AutoModelForCausalLM
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
@@ -243,18 +243,16 @@ class Engine:
         L = max(len(j.examples[i][0]) for j, i in rows)
         n = len(rows)
         ids = torch.full((n, L), self.pad_id, dtype=torch.long)
-        att = torch.zeros((n, L), dtype=torch.long)
         lab = torch.full((n, L), -100, dtype=torch.long)
         wts = torch.zeros((n, L), dtype=torch.float32)
         for k, (j, i) in enumerate(rows):
             x, y, _ = j.examples[i]
             ids[k, :len(x)] = torch.tensor(x)
-            att[k, :len(x)] = 1
             lab[k, :len(y)] = torch.tensor(y)
         for r0, r1, j in segs:
             wts[r0:r1] = j.loss_scale / j.step_tokens()
         dev = self.device
-        ids, att = ids.to(dev, non_blocking=True), att.to(dev, non_blocking=True)
+        ids = ids.to(dev, non_blocking=True)
         tgt = lab[:, 1:].to(dev, non_blocking=True)
         wts = wts[:, 1:].to(dev, non_blocking=True)
         row_of = torch.arange(n).unsqueeze(1).expand(n, L - 1).to(dev)
@@ -264,7 +262,10 @@ class Engine:
                             [j.params[(layer, name)][1] for j in js], s) for r0, r1, js, s in runs_by_name[name])
         try:
             with torch.autocast(dev.type, dtype=torch.float16, enabled=self.half):
-                h = self.body(input_ids=ids, attention_mask=att).last_hidden_state[:, :-1]
+                # Right padding + causal attention: a real token never attends to a later (pad) position, so no
+                # padding mask is needed. Without a mask SDPA runs is_causal with the memory-efficient kernel instead
+                # of materialising [rows, heads, L, L] scores. Pad positions are excluded from the loss.
+                h = self.body(input_ids=ids).last_hidden_state[:, :-1]
                 sel = tgt != -100
                 hs, ts, ws, rs = h[sel], tgt[sel], wts[sel], row_of[sel]
                 ce = []

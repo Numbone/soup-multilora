@@ -94,6 +94,16 @@ def main():
     rel = max(((p.grad - g).norm() / g.norm().clamp_min(1e-12)).item() for p, g in zip(c2.plist, gc))
     print("grouped vs loop: max relative grad diff", rel)
     assert rel < 1e-4, rel
+    # right padding without a mask: rows of different length in one bucket == each row alone (no padding)
+    assert len(exA[0][0]) != len(exA[1][0])
+    p1 = eng.new_job("p1", spec(8, allt, 1), exA)
+    for p, q in zip(p1.plist, a1.plist):
+        p.data.copy_(q.data)
+    eng._forward_backward([(p1, 0)])
+    eng._forward_backward([(p1, 1)])
+    rel = max(((p.grad - g).norm() / g.norm().clamp_min(1e-12)).item() for p, g in zip(p1.plist, g1))
+    print("padded bucket vs unpadded rows: max relative grad diff", rel)
+    assert rel < 1e-4, rel
     # full iteration bookkeeping
     a1.reset_step(); a2.reset_step(); b2.reset_step()
     eng.iterate([a2, b2], 10 ** 6)
