@@ -34,22 +34,45 @@ class MultiLoRALinear(nn.Module):
         self.base = base
         self.segs = ()  # runs: [(row0, row1, k, [A], [B], scaling)]; k adapters with equal rank and row count
 
+    @staticmethod
+    def _down(xs, k, As):
+        """xs @ A^T per adapter -> [k, rows*L, r] (k > 1: zero-copy view of equal-sized row blocks + bmm)."""
+        if k == 1:
+            return F.linear(xs, As[0].to(xs.dtype)).reshape(1, -1, As[0].shape[0])
+        # Batch elements never mix, so one adapter's values (even inf) cannot reach another's rows.
+        A = torch.stack([a.to(xs.dtype) for a in As])          # [k, r, in]
+        return torch.bmm(xs.reshape(k, -1, xs.shape[-1]), A.transpose(1, 2))
+
+    @staticmethod
+    def _up_t(Bs, s, dtype):
+        """(s * B)^T stacked: [k, r, out]; the LoRA scale is folded into the small B instead of the big output."""
+        return torch.stack([(b * s).to(dtype) for b in Bs]).transpose(1, 2)
+
     def forward(self, x):
         y = self.base(x)
-        for r0, r1, k, As, Bs, s in self.segs:
+        segs = self.segs
+        if not segs:
+            return y
+        n, out = x.shape[0], y.shape[-1]
+        if len(segs) == 1 and segs[0][0] == 0 and segs[0][1] == n:
+            # one run covers every row: fuse the add into the second matmul (no extra pass over y)
+            _, _, k, As, Bs, s = segs[0]
+            t = self._down(x, k, As)
+            yk = y.reshape(k, -1, out)
+            return torch.baddbmm(yk, t, self._up_t(Bs, s, x.dtype)).reshape(y.shape)
+        # several runs: build the delta block by block (zeros for rows of adapters without this module), one add.
+        # Out-of-place on purpose: in-place slice adds make autograd copy the whole output per slice.
+        parts, pos = [], 0
+        for r0, r1, k, As, Bs, s in segs:
+            if r0 > pos:
+                parts.append(y.new_zeros((r0 - pos,) + y.shape[1:]))
             xs = x[r0:r1]
-            if k == 1:
-                d = F.linear(F.linear(xs, As[0].to(xs.dtype)), Bs[0].to(xs.dtype))
-            else:
-                # k adapters, equal rows each: a zero-copy view [k, rows*L, in] and two batched matmuls.
-                # Batch elements never mix, so one adapter's values (even inf) cannot reach another's rows.
-                xk = xs.reshape(k, -1, xs.shape[-1])
-                A = torch.stack(As).to(xs.dtype)               # [k, r, in]
-                B = torch.stack(Bs).to(xs.dtype)               # [k, out, r]
-                d = torch.bmm(torch.bmm(xk, A.transpose(1, 2)), B.transpose(1, 2))
-                d = d.reshape(xs.shape[:-1] + (d.shape[-1],))
-            y[r0:r1] += d * s
-        return y
+            d = torch.bmm(self._down(xs, k, As), self._up_t(Bs, s, x.dtype))
+            parts.append(d.reshape(xs.shape[:-1] + (out,)))
+            pos = r1
+        if pos < n:
+            parts.append(y.new_zeros((n - pos,) + y.shape[1:]))
+        return y + torch.cat(parts)
 
 
 class AdapterJob:
@@ -188,6 +211,11 @@ class Engine:
         # fp16 base + autocast on CUDA (as the baseline); SOUP_HALF=1 emulates it on other devices (MPS)
         self.half = self.cuda or os.environ.get("SOUP_HALF") == "1"
         self.dtype = torch.float16 if self.half else torch.float32
+        if self.cuda and torch.cuda.get_device_capability(self.device)[0] < 8:
+            # Pre-Ampere (T4): SDPA with enable_gqa has no memory-efficient kernel and falls back to the math path
+            # (L x L scores in memory). Repeating K/V heads instead lets SDPA use the efficient causal kernel.
+            import transformers.integrations.sdpa_attention as hf_sdpa
+            hf_sdpa.use_gqa_in_sdpa = lambda *a, **k: False
         model = AutoModelForCausalLM.from_pretrained(model_path, dtype=self.dtype, attn_implementation="sdpa")
         model.to(self.device).eval().requires_grad_(False)
         self.model = model

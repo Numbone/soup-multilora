@@ -1,5 +1,4 @@
 """HTTP API (FastAPI) + dispatcher of jobs to GPU worker processes."""
-import asyncio
 import hmac
 import json
 import multiprocessing as mp
@@ -7,7 +6,7 @@ import os
 import secrets
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -37,8 +36,7 @@ class State:
 
 
 S = State()
-FMT = None
-POOL = ThreadPoolExecutor(max_workers=4)
+TOKENIZE = None  # process pool: chat-template rendering is pure Python and would serialise on the GIL
 
 
 def _listen(out_q, n_workers):
@@ -97,9 +95,13 @@ def start_workers():
 
 @app.on_event("startup")
 def _startup():
-    global FMT
     os.makedirs(TAR_DIR, exist_ok=True)
-    FMT = Formatter(MODEL_PATH)
+    global TOKENIZE
+    TOKENIZE = ProcessPoolExecutor(max_workers=int(os.environ.get("SOUP_TOKENIZE_PROCS", "3")),
+                                   mp_context=mp.get_context("spawn"), initializer=_proc_init,
+                                   initargs=(MODEL_PATH,))
+    for f in [TOKENIZE.submit(_proc_init, MODEL_PATH) for _ in range(6)]:  # warm every pool process
+        f.result()
     start_workers()
 
 
@@ -113,8 +115,16 @@ def _auth(job_id, request):
     return j
 
 
+_FMT_PROC = None
+
+
+def _proc_init(model_path):
+    global _FMT_PROC
+    _FMT_PROC = Formatter(model_path)
+
+
 def _encode(spec):
-    return FMT.encode_job(spec)
+    return _FMT_PROC.encode_job(spec)
 
 
 @app.post("/v1/jobs")
@@ -126,19 +136,14 @@ async def post_job(request: Request):
         S.stats["rejected"] += 1
         return JSONResponse({"error": "invalid job"}, status_code=400)
     now = time.time()
-    try:
-        ex = await asyncio.get_running_loop().run_in_executor(POOL, _encode, spec)
-    except Exception:
-        S.stats["rejected"] += 1
-        return JSONResponse({"error": "invalid job"}, status_code=400)
     jid = secrets.token_hex(12)
     token = secrets.token_hex(24)
-    cost = float(sum(len(e[0]) for e in ex)) * spec["train"]["epochs"]
+    # Answer right away: the harness posts jobs one after another and counts time from the arrival moment, so
+    # tokenisation (chat template, ~0.5 s per job) runs in a process pool after the response.
+    cost = _cost_estimate(spec)
     fast = spec["tier"] == "fast"
     # own estimate of the fast deadline: max(60 s, 3 x an optimistic single-job time); the harness ignores it
     deadline = now + (max(FAST_DEADLINE_S, 3 * cost / BASELINE_TOK_S) if fast else BATCH_WINDOW_S)
-    spec["_arrival"], spec["_deadline"] = now, deadline
-    spec.pop("examples")
     with S.lock:
         # fast jobs go to the GPU with the least fast work (they preempt batch work there), batch to the least loaded
         key = (lambda g: (S.fast_load[g], S.load[g])) if fast else (lambda g: S.load[g])
@@ -147,11 +152,38 @@ async def post_job(request: Request):
         if fast:
             S.fast_load[gpu] += cost
         S.jobs[jid] = {"token": token, "tier": spec["tier"], "status": "queued", "done_steps": 0,
-                       "total_steps": None, "loss": None, "done_at": None, "tar": None, "gpu": gpu, "cost": cost, "fast": fast,
-                       "arrival": now}
+                       "total_steps": None, "loss": None, "done_at": None, "tar": None, "gpu": gpu, "cost": cost,
+                       "fast": fast, "arrival": now}
         S.stats["posted"] += 1
-    S.workers[gpu][1].put((jid, spec, ex))
+    spec["_arrival"], spec["_deadline"] = now, deadline
+    fut = TOKENIZE.submit(_encode, spec)
+    fut.add_done_callback(lambda f, jid=jid, spec=spec, gpu=gpu: _dispatch(jid, spec, gpu, f))
     return {"job_id": jid, "token": token, "tier": spec["tier"], "deadline": deadline}
+
+
+def _cost_estimate(spec):
+    """Rough token count without tokenising (~3.5 chars per token, capped by max_len) for GPU balancing."""
+    ml = spec["train"]["max_len"]
+    n = sum(min(ml, 16 + (len(r["instruction"]) + len(r.get("input", "")) + len(r["output"])) / 3.5)
+            for r in spec["examples"])
+    return float(n) * spec["train"]["epochs"]
+
+
+def _dispatch(jid, spec, gpu, fut):
+    try:
+        ex = fut.result()
+    except Exception as e:  # should not happen for a validated job; report instead of hanging
+        with S.lock:
+            j = S.jobs[jid]
+            j["status"], j["done_at"] = "failed", time.time()
+            S.load[gpu] -= j["cost"]
+            if j["fast"]:
+                S.fast_load[gpu] -= j["cost"]
+            S.stats["failed"] += 1
+        print("tokenisation failed", jid, repr(e), flush=True)
+        return
+    spec.pop("examples", None)
+    S.workers[gpu][1].put((jid, spec, ex))
 
 
 @app.get("/v1/jobs/{job_id}")
