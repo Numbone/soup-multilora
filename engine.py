@@ -8,6 +8,7 @@ its own gradient clipping and its own AdamW.
 import io
 import json
 import math
+import os
 import tarfile
 import time
 
@@ -32,14 +33,23 @@ class MultiLoRALinear(nn.Module):
     def __init__(self, base: nn.Linear):
         super().__init__()
         self.base = base
-        self.segs = ()  # [(row0, row1, A, B, scaling)]
+        self.segs = ()  # runs: [(row0, row1, k, [A], [B], scaling)]; k adapters with equal rank and row count
 
     def forward(self, x):
         y = self.base(x)
-        for r0, r1, A, B, s in self.segs:
+        for r0, r1, k, As, Bs, s in self.segs:
             xs = x[r0:r1]
-            d = F.linear(F.linear(xs, A.to(xs.dtype)), B.to(xs.dtype)) * s
-            y[r0:r1] += d
+            if k == 1:
+                d = F.linear(F.linear(xs, As[0].to(xs.dtype)), Bs[0].to(xs.dtype))
+            else:
+                # k adapters, equal rows each: a zero-copy view [k, rows*L, in] and two batched matmuls.
+                # Batch elements never mix, so one adapter's values (even inf) cannot reach another's rows.
+                xk = xs.reshape(k, -1, xs.shape[-1])
+                A = torch.stack(As).to(xs.dtype)               # [k, r, in]
+                B = torch.stack(Bs).to(xs.dtype)               # [k, out, r]
+                d = torch.bmm(torch.bmm(xk, A.transpose(1, 2)), B.transpose(1, 2))
+                d = d.reshape(xs.shape[:-1] + (d.shape[-1],))
+            y[r0:r1] += d * s
         return y
 
 
@@ -160,6 +170,7 @@ class Engine:
                 self.mods[(i, name)] = m
         self.max_rows_tokens = max_rows_tokens  # padded tokens per forward/backward chunk (memory bound)
         self.pad_id = 0
+        self.grouped = os.environ.get("SOUP_GROUPED", "1") == "1"  # batched LoRA matmuls (H: grouped bmm)
 
     def new_job(self, jid, spec, examples):
         return AdapterJob(jid, spec, examples, self.n_layers, self.dims, self.device)
@@ -202,13 +213,29 @@ class Engine:
             out.append(cur)
         return out
 
+    def _runs(self, segs, name):
+        """Merge adjacent segments of adapters that train `name` with equal rank, scale and row count."""
+        runs = []
+        for r0, r1, j in segs:
+            if name not in j.targets:
+                continue
+            key = (j.r, j.scaling, r1 - r0)
+            if self.grouped and runs and runs[-1][4] == key and runs[-1][1] == r0:
+                runs[-1][1] = r1
+                runs[-1][2].append(j)
+            else:
+                runs.append([r0, r1, [j], j.scaling, key])
+        return [(r0, r1, js, s) for r0, r1, js, s, _ in runs]
+
     def _forward_backward(self, bucket):
         # rows grouped by job -> contiguous segments
         order = {}
         for j, idx in bucket:
             order.setdefault(j, []).append(idx)
         rows, segs = [], []
-        for j, idxs in order.items():
+        # adapters with equal targets/rank/scale/row count end up adjacent -> one batched matmul per run
+        for j, idxs in sorted(order.items(), key=lambda kv: (tuple(kv[0].targets), kv[0].r, kv[0].scaling,
+                                                              len(kv[1]))):
             segs.append((len(rows), len(rows) + len(idxs), j))
             rows += [(j, i) for i in idxs]
         L = max(len(j.examples[i][0]) for j, i in rows)
@@ -229,9 +256,10 @@ class Engine:
         tgt = lab[:, 1:].to(dev, non_blocking=True)
         wts = wts[:, 1:].to(dev, non_blocking=True)
         row_of = torch.arange(n).unsqueeze(1).expand(n, L - 1).to(dev)
+        runs_by_name = {name: self._runs(segs, name) for name in TARGETS}
         for (layer, name), m in self.mods.items():
-            m.segs = tuple((r0, r1, *j.params[(layer, name)], j.scaling) for r0, r1, j in segs
-                           if (layer, name) in j.params)
+            m.segs = tuple((r0, r1, len(js), [j.params[(layer, name)][0] for j in js],
+                            [j.params[(layer, name)][1] for j in js], s) for r0, r1, js, s in runs_by_name[name])
         try:
             with torch.autocast(dev.type, dtype=torch.float16, enabled=self.cuda):
                 h = self.body(input_ids=ids, attention_mask=att).last_hidden_state[:, :-1]

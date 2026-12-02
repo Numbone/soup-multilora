@@ -68,6 +68,32 @@ def main():
     rel = max(((p.grad - g).norm() / g.norm().clamp_min(1e-12)).item() for p, g in zip(a2.plist, g1))
     print("isolation: max relative grad diff", rel)
     assert rel < 1e-4, rel
+    # same rank/targets/row count -> neighbour shares the batched matmul run; grads must still be isolated
+    a3g = eng.new_job("a3g", spec(8, allt, 1), exA)
+    for p, q in zip(a3g.plist, a1.plist):
+        p.data.copy_(q.data)
+    c2 = eng.new_job("c2", spec(8, allt, 5), garbage)
+    for p in c2.plist[1::2]:
+        p.data.normal_(0, 1.0)  # large B: the neighbour's deltas are big
+    segs_seen = []
+    orig = eng._runs
+    eng._runs = lambda segs, name: (lambda r: (segs_seen.append(max(len(x[2]) for x in r)), r)[1])(orig(segs, name))
+    eng._forward_backward([(a3g, 0), (c2, 0), (a3g, 1), (c2, 1)])
+    eng._runs = orig
+    assert max(segs_seen) == 2, segs_seen  # really grouped
+    rel = max(((p.grad - g).norm() / g.norm().clamp_min(1e-12)).item() for p, g in zip(a3g.plist, g1))
+    print("isolation (grouped run): max relative grad diff", rel)
+    assert rel < 1e-4, rel
+    # grouped vs per-segment path: identical gradients for both adapters
+    gc = [p.grad.clone() for p in c2.plist]
+    for p in a3g.plist + c2.plist:
+        p.grad = None
+    eng.grouped = False
+    eng._forward_backward([(a3g, 0), (c2, 0), (a3g, 1), (c2, 1)])
+    eng.grouped = True
+    rel = max(((p.grad - g).norm() / g.norm().clamp_min(1e-12)).item() for p, g in zip(c2.plist, gc))
+    print("grouped vs loop: max relative grad diff", rel)
+    assert rel < 1e-4, rel
     # full iteration bookkeeping
     a1.reset_step(); a2.reset_step(); b2.reset_step()
     eng.iterate([a2, b2], 10 ** 6)
