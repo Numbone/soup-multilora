@@ -151,7 +151,9 @@ class Engine:
         from transformers import AutoModelForCausalLM
         self.device = torch.device(device)
         self.cuda = self.device.type == "cuda"
-        self.dtype = torch.float16 if self.cuda else torch.float32
+        # fp16 base + autocast on CUDA (as the baseline); SOUP_HALF=1 emulates it on other devices (MPS)
+        self.half = self.cuda or os.environ.get("SOUP_HALF") == "1"
+        self.dtype = torch.float16 if self.half else torch.float32
         model = AutoModelForCausalLM.from_pretrained(model_path, dtype=self.dtype, attn_implementation="sdpa")
         model.to(self.device).eval().requires_grad_(False)
         self.model = model
@@ -261,7 +263,7 @@ class Engine:
             m.segs = tuple((r0, r1, len(js), [j.params[(layer, name)][0] for j in js],
                             [j.params[(layer, name)][1] for j in js], s) for r0, r1, js, s in runs_by_name[name])
         try:
-            with torch.autocast(dev.type, dtype=torch.float16, enabled=self.cuda):
+            with torch.autocast(dev.type, dtype=torch.float16, enabled=self.half):
                 h = self.body(input_ids=ids, attention_mask=att).last_hidden_state[:, :-1]
                 sel = tgt != -100
                 hs, ts, ws, rs = h[sel], tgt[sel], wts[sel], row_of[sel]
