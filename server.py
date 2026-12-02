@@ -17,6 +17,7 @@ from data import BadJob, Formatter, validate
 MODEL_PATH = os.environ["SOUP_MODEL_PATH"]
 TAR_DIR = os.environ.get("SOUP_TAR_DIR", "/tmp/soup-adapters")
 FAST_DEADLINE_S = 60.0   # own estimate only; the harness computes deadlines itself
+BASELINE_TOK_S = 2500.0  # optimistic per-job training speed of a one-job-per-GPU service (keeps the estimate early)
 BATCH_WINDOW_S = 360.0
 MAX_ROWS_TOKENS = int(os.environ.get("SOUP_MAX_ROWS_TOKENS", "3072"))
 
@@ -31,6 +32,7 @@ class State:
         self.ready = False
         self.workers = []
         self.load = []          # outstanding training tokens per GPU
+        self.fast_load = []     # outstanding fast-tier tokens per GPU
         self.stats = {"posted": 0, "rejected": 0, "done": 0, "failed": 0, "log": []}
 
 
@@ -65,10 +67,14 @@ def _listen(out_q, n_workers):
                 j["done_steps"], j["total_steps"], j["loss"], j["tar"] = val
                 j["status"], j["done_at"] = "done", time.time()
                 S.load[j["gpu"]] -= j["cost"]
+                if j["fast"]:
+                    S.fast_load[j["gpu"]] -= j["cost"]
                 S.stats["done"] += 1
             elif kind == "failed":
                 j["status"], j["done_at"] = "failed", time.time()
                 S.load[j["gpu"]] -= j["cost"]
+                if j["fast"]:
+                    S.fast_load[j["gpu"]] -= j["cost"]
                 S.stats["failed"] += 1
                 print("job failed", key, val, flush=True)
 
@@ -79,6 +85,7 @@ def start_workers():
     ctx = mp.get_context("spawn")
     out_q = ctx.Queue()
     S.load = [0.0] * n
+    S.fast_load = [0.0] * n
     for g in range(n):
         q = ctx.Queue()
         from worker import run_worker
@@ -126,15 +133,21 @@ async def post_job(request: Request):
         return JSONResponse({"error": "invalid job"}, status_code=400)
     jid = secrets.token_hex(12)
     token = secrets.token_hex(24)
-    deadline = now + (FAST_DEADLINE_S if spec["tier"] == "fast" else BATCH_WINDOW_S)
+    cost = float(sum(len(e[0]) for e in ex)) * spec["train"]["epochs"]
+    fast = spec["tier"] == "fast"
+    # own estimate of the fast deadline: max(60 s, 3 x an optimistic single-job time); the harness ignores it
+    deadline = now + (max(FAST_DEADLINE_S, 3 * cost / BASELINE_TOK_S) if fast else BATCH_WINDOW_S)
     spec["_arrival"], spec["_deadline"] = now, deadline
     spec.pop("examples")
-    cost = float(sum(len(e[0]) for e in ex)) * spec["train"]["epochs"]
     with S.lock:
-        gpu = min(range(len(S.load)), key=lambda g: S.load[g])
+        # fast jobs go to the GPU with the least fast work (they preempt batch work there), batch to the least loaded
+        key = (lambda g: (S.fast_load[g], S.load[g])) if fast else (lambda g: S.load[g])
+        gpu = min(range(len(S.load)), key=key)
         S.load[gpu] += cost
+        if fast:
+            S.fast_load[gpu] += cost
         S.jobs[jid] = {"token": token, "tier": spec["tier"], "status": "queued", "done_steps": 0,
-                       "total_steps": None, "loss": None, "done_at": None, "tar": None, "gpu": gpu, "cost": cost,
+                       "total_steps": None, "loss": None, "done_at": None, "tar": None, "gpu": gpu, "cost": cost, "fast": fast,
                        "arrival": now}
         S.stats["posted"] += 1
     S.workers[gpu][1].put((jid, spec, ex))

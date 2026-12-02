@@ -36,15 +36,9 @@ def _run(gpu, model_path, in_q, out_q, tar_dir, max_rows_tokens):
     _warmup(eng)
     out_q.put(("ready", gpu, None))
 
-    waiting, active = [], []   # waiting: (jid, spec, examples) not yet materialised on the GPU
+    waiting, active = [], []   # waiting: _Pending jobs not yet materialised on the GPU
     rate = None                # tokens / second, EMA
     exporter = _Exporter(out_q, tar_dir, model_name)
-
-    def prio(item):
-        spec = item[1] if isinstance(item, tuple) else None
-        tier = spec["tier"] if spec else item.tier
-        dl = spec["_deadline"] if spec else item.deadline
-        return (tier != "fast", dl)
 
     while True:
         block = not active and not waiting
@@ -55,28 +49,31 @@ def _run(gpu, model_path, in_q, out_q, tar_dir, max_rows_tokens):
                 if msg is None:
                     exporter.close()
                     return
-                waiting.append(msg)
+                jid, spec, ex = msg
+                waiting.append(_Pending(jid, spec, ex))
         except queue.Empty:
             pass
         if not active and not waiting:
             continue
-        # admit waiting jobs by priority while memory allows (fast jobs always admitted)
-        waiting.sort(key=prio)
+        now = time.time()
+        r = rate or DEFAULT_RATE
+        # admit waiting jobs by priority while adapter memory allows (fast jobs always admitted)
+        waiting.sort(key=lambda p: priority(p, now, r))
         used = sum(j.param_bytes for j in active)
         still = []
-        for jid, spec, ex in waiting:
-            need = adapter_bytes(spec, eng.dims, eng.n_layers)
-            if spec["tier"] == "fast" or used + need <= MAX_ACTIVE_PARAM_BYTES or not active:
-                j = eng.new_job(jid, spec, ex)
+        for p in waiting:
+            need = adapter_bytes(p.spec, eng.dims, eng.n_layers)
+            if p.tier == "fast" or used + need <= MAX_ACTIVE_PARAM_BYTES or not active:
+                j = eng.new_job(p.id, p.spec, p.ex)
                 j.param_bytes = need
                 active.append(j)
                 used += need
-                out_q.put(("running", jid, (0, j.total_steps, None)))
+                out_q.put(("running", j.id, (0, j.total_steps, None)))
             else:
-                still.append((jid, spec, ex))
+                still.append(p)
         waiting = still
-        active.sort(key=lambda j: (j.tier != "fast", j.deadline))
-        budget = _budget(active, rate)
+        active.sort(key=lambda j: priority(j, now, r))
+        budget = _budget(active, r, now)
         t0 = time.time()
         try:
             stepped, finished = eng.iterate(active, budget)
@@ -87,9 +84,8 @@ def _run(gpu, model_path, in_q, out_q, tar_dir, max_rows_tokens):
             out_q.put(("log", gpu, f"OOM: max_rows_tokens -> {eng.max_rows_tokens}"))
             continue
         dt = time.time() - t0
-        toks = sum(len(j.examples[i][0]) for j in stepped for i in j.steps[j.cur - 1])
-        if toks and dt > 0:
-            rate = toks / dt if rate is None else 0.8 * rate + 0.2 * toks / dt
+        if eng.last_tokens >= 1024 and dt > 0:  # small iterations are overhead-bound, keep them out of the rate
+            rate = eng.last_tokens / dt if rate is None else 0.8 * rate + 0.2 * eng.last_tokens / dt
         for j in stepped:
             out_q.put(("progress", j.id, (j.cur, j.total_steps, j.last_loss)))
         for j in finished:
@@ -97,20 +93,46 @@ def _run(gpu, model_path, in_q, out_q, tar_dir, max_rows_tokens):
             exporter.submit(j)
 
 
-def _budget(active, rate):
-    """Token budget of the next iteration: large for throughput, smaller when a fast job needs more steps/second."""
-    if rate is None:
-        return ITER_TOKENS
-    now = time.time()
+DEFAULT_RATE = 1500.0      # tokens/s before the first measurement
+URGENT_MARGIN_S = 45.0     # a batch job whose slack minus its own remaining time is below this goes first (EDF)
+
+
+class _Pending:
+    """A job not yet materialised on the GPU."""
+
+    def __init__(self, jid, spec, ex):
+        self.id, self.spec, self.ex = jid, spec, ex
+        self.tier, self.deadline = spec["tier"], spec["_deadline"]
+        self.work = sum(len(e[0]) for e in ex) * spec["train"]["epochs"]
+
+    def remaining_tokens(self):
+        return self.work
+
+
+def priority(j, now, rate):
+    """Lower runs first. Fast: earliest deadline. Batch: urgent-but-feasible by deadline, then shortest remaining
+    work first (maximises jobs on time under overload), then jobs that cannot make their window anyway."""
+    if j.tier == "fast":
+        return (0, j.deadline)
+    need = j.remaining_tokens() / rate
+    slack = j.deadline - now
+    if slack < need:
+        return (3, need)
+    if slack - need < URGENT_MARGIN_S:
+        return (1, j.deadline)
+    return (2, need)
+
+
+def _budget(active, rate, now):
+    """Tokens of the next iteration. A fast job makes one step per iteration, so the iteration must be short enough
+    for its remaining steps to fit before its deadline; batch work only fills what is left of that budget."""
     b = ITER_TOKENS
     for j in active:
-        if j.tier != "fast":
+        if j.tier != "fast" or j.done:
             continue
         steps_left = j.total_steps - j.cur
-        slack = j.deadline - now
-        if steps_left <= 0 or slack <= 0:
-            continue
-        b = min(b, int(0.6 * rate * slack / steps_left))
+        slack = max(j.deadline - now, 1.0)
+        b = min(b, int(0.7 * rate * slack / steps_left))
     return max(MIN_ITER_TOKENS, b)
 
 

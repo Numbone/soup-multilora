@@ -65,9 +65,25 @@ def _bench(eng, name, n_jobs, bs, L, r, budget, iters):
     print(f"{name:28s} speedup x{res[False] / res[True]:.2f}", flush=True)
 
 
+def profile(eng, n_jobs, bs, L, r):
+    from torch.profiler import profile as prof, ProfilerActivity
+    jobs = make_jobs(eng, n_jobs, bs, bs * 6, L, r)
+    for _ in range(2):
+        eng.iterate(jobs, 12288)
+    torch.cuda.synchronize()
+    with prof(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
+        eng.iterate(jobs, 12288)
+        torch.cuda.synchronize()
+    print(f"profile: {n_jobs} jobs bs{bs} L{L} r{r}", flush=True)
+    print(p.key_averages().table(sort_by="cuda_time_total", row_limit=22, max_name_column_width=60), flush=True)
+    del jobs
+    torch.cuda.empty_cache()
+
+
 def main():
     from huggingface_hub import snapshot_download
     eng = E.Engine(snapshot_download("Qwen/Qwen3-0.6B"), "cuda:0", max_rows_tokens=int(os.environ.get("ROWS", 3072)))
+    profile(eng, 8, 8, 512, 16)
     bench(eng, "tiny 32 adapters r8 bs1 L256", 32, 1, 256, 8, 12288)
     bench(eng, "tiny 16 adapters r16 bs2 L256", 16, 2, 256, 16, 12288)
     bench(eng, "burst 8 adapters bs8 L512", 8, 8, 512, 16, 12288)

@@ -15,7 +15,6 @@ import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
 ATTN = ("q_proj", "k_proj", "v_proj", "o_proj")
 MLP = ("gate_proj", "up_proj", "down_proj")
@@ -88,6 +87,7 @@ class AdapterJob:
             perm = torch.randperm(n, generator=g).tolist()
             self.steps += [perm[i:i + self.bs] for i in range(0, n, self.bs)]
         self.total_steps = len(self.steps)
+        self.step_lens = [sum(len(examples[i][0]) for i in st) for st in self.steps]  # padded-free tokens per step
         self.cur = 0  # index of the current step
         self.pos = 0  # examples of the current step already processed
         self.loss_scale = INIT_SCALE
@@ -100,6 +100,12 @@ class AdapterJob:
     @property
     def done(self):
         return self.cur >= self.total_steps
+
+    def remaining_tokens(self):
+        if self.done:
+            return 0
+        cur = self.steps[self.cur]
+        return sum(self.step_lens[self.cur + 1:]) + sum(len(self.examples[i][0]) for i in cur[self.pos:])
 
     def step_tokens(self):
         return max(1, sum(self.examples[i][2] for i in self.steps[self.cur]))
@@ -142,8 +148,36 @@ def lora_config_dict(r, alpha, targets, model_name):
     return json.loads(json.dumps(d, default=lambda o: sorted(o) if isinstance(o, set) else str(o)))
 
 
-def _ce_chunk(h, w, t):
-    return F.cross_entropy(F.linear(h, w).float(), t, reduction="none")
+class FusedLinearCE(torch.autograd.Function):
+    """sum_i wt_i * CE(h_i @ W^T, t_i) with the gradient w.r.t. h computed in the forward pass, chunk by chunk.
+
+    W is frozen and wt (per-token loss weights) is known before backward, so d loss / d h can be produced while the
+    logits chunk is still in memory: no logits are kept and the lm_head forward is not recomputed in backward.
+    Returns (weighted loss sum, per-token CE). Rows are independent, so adapters never see each other's tokens.
+    """
+
+    @staticmethod
+    def forward(ctx, h, w, t, wt, chunk):
+        ce = torch.empty(h.shape[0], dtype=torch.float32, device=h.device)
+        gh = torch.empty_like(h)
+        for c in range(0, h.shape[0], chunk):
+            hc, tc = h[c:c + chunk], t[c:c + chunk]
+            logits = (hc @ w.t()).float()
+            lse = torch.logsumexp(logits, dim=-1)
+            ce[c:c + chunk] = lse - logits.gather(1, tc[:, None]).squeeze(1)
+            p = logits.sub_(lse[:, None]).exp_()                  # softmax, in place
+            p.scatter_add_(1, tc[:, None], torch.full_like(lse[:, None], -1.0))
+            p.mul_(wt[c:c + chunk, None])
+            gh[c:c + chunk] = p.to(h.dtype) @ w
+            del logits, p
+        ctx.save_for_backward(gh)
+        ctx.mark_non_differentiable(ce)
+        return (ce * wt).sum(), ce
+
+    @staticmethod
+    def backward(ctx, g_loss, g_ce):
+        (gh,) = ctx.saved_tensors
+        return gh * g_loss.to(gh.dtype), None, None, None, None
 
 
 class Engine:
@@ -180,16 +214,18 @@ class Engine:
     # -------------------------------------------------------------- one shared iteration
 
     def plan(self, jobs, token_budget):
-        """Pick examples for this iteration: jobs in priority order, each contributes (part of) its current step."""
+        """Pick examples for this iteration: jobs in priority order, each contributes (part of) its current step.
+        Fast jobs always get their whole remaining step, so a fast step never spans several iterations."""
         items, used = [], 0
         for j in jobs:
             if j.done:
                 continue
             rem = j.remaining_in_step()
+            whole = j.tier == "fast"
             take = []
             for idx in rem:
                 L = len(j.examples[idx][0])
-                if used + L > token_budget and (items or take):
+                if not whole and used + L > token_budget and (items or take):
                     break
                 take.append(idx)
                 used += L
@@ -268,12 +304,8 @@ class Engine:
                 h = self.body(input_ids=ids).last_hidden_state[:, :-1]
                 sel = tgt != -100
                 hs, ts, ws, rs = h[sel], tgt[sel], wts[sel], row_of[sel]
-                ce = []
-                for c in range(0, hs.shape[0], CE_CHUNK):
-                    ce.append(checkpoint(_ce_chunk, hs[c:c + CE_CHUNK], self.lm_w, ts[c:c + CE_CHUNK],
-                                         use_reentrant=False))
-                ce = torch.cat(ce)
-            (ce * ws).sum().backward()
+            loss, ce = FusedLinearCE.apply(hs, self.lm_w, ts, ws, CE_CHUNK)
+            loss.backward()
         finally:
             for m in self.mods.values():
                 m.segs = ()
@@ -286,6 +318,7 @@ class Engine:
     def iterate(self, jobs, token_budget):
         """Run one shared iteration. Returns the jobs whose optimizer step happened (and the finished ones)."""
         items = self.plan(jobs, token_budget)
+        self.last_tokens = sum(len(j.examples[i][0]) for j, idxs in items for i in idxs)
         if not items:
             return [], []
         rows = [(j, i) for j, idxs in items for i in idxs]

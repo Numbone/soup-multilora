@@ -134,3 +134,26 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_fused_ce():
+    import torch.nn.functional as F
+    from engine import FusedLinearCE
+    torch.manual_seed(0)
+    h = torch.randn(37, 16, dtype=torch.float64, requires_grad=True)
+    w = torch.randn(50, 16, dtype=torch.float64)
+    t = torch.randint(0, 50, (37,))
+    wt = torch.rand(37, dtype=torch.float64)
+    loss, ce = FusedLinearCE.apply(h, w, t, wt, 8)
+    loss.backward()
+    g1 = h.grad.clone()
+    h.grad = None
+    ref = (F.cross_entropy(h @ w.t(), t, reduction="none") * wt).sum()
+    ref.backward()
+    # logits are upcast to fp32 inside (as in the baseline), so compare at fp32 precision
+    assert torch.allclose(loss, ref, rtol=1e-5) and torch.allclose(g1, h.grad, atol=1e-5), (g1 - h.grad).abs().max()
+    print("fused CE == autograd CE")
+
+
+if __name__ == "__main__":
+    test_fused_ce()
